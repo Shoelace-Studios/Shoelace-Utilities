@@ -17,7 +17,15 @@ namespace ShoelaceStudios.Utilities.Extensions
         /// Only meaningful once the pipeline has evaluated at least once
         /// (e.g. in Play mode, or with editor preview running).
         /// </summary>
-        Final
+        Final,
+
+        /// <summary>
+        /// Where the camera will rest: the pipeline is evaluated with damping skipped, and the pose is taken
+        /// before noise and other corrections. Use it to measure a shot that isn't live yet, or the shot a
+        /// blend is heading to. Evaluating a camera that isn't live resets its damping, which is harmless
+        /// because nothing is looking through it. A live camera returns its current raw state unchanged.
+        /// </summary>
+        Settled
     }
 
     /// <summary>
@@ -111,6 +119,68 @@ namespace ShoelaceStudios.Utilities.Extensions
             return state.Lens.Orthographic
                 ? OrthographicRay(viewportPoint, state, aspect)
                 : PerspectiveRay(viewportPoint, state, aspect);
+        }
+
+        /// <summary>
+        /// Like WorldToViewportPoint, but false when the point is behind the camera, where x/y are meaningless.
+        /// </summary>
+        public static bool TryWorldToViewportPoint(
+            this CinemachineCamera vcam,
+            Vector3 worldPoint,
+            float aspect,
+            out Vector3 viewportPoint,
+            CameraProjection projection = CameraProjection.Raw)
+        {
+            viewportPoint = vcam.WorldToViewportPoint(worldPoint, aspect, projection);
+            return viewportPoint.z > 0f;
+        }
+
+        /// <summary>
+        /// True when the point is in front of the camera and inside the frame, shrunk on every side by
+        /// margin (a fraction of the frame, 0..0.5).
+        /// </summary>
+        public static bool IsInFrame(
+            this CinemachineCamera vcam,
+            Vector3 worldPoint,
+            float aspect,
+            float margin = 0f,
+            CameraProjection projection = CameraProjection.Raw)
+        {
+            if (!vcam.TryWorldToViewportPoint(worldPoint, aspect, out Vector3 viewport, projection)) return false;
+            return viewport.x >= margin && viewport.x <= 1f - margin && viewport.y >= margin && viewport.y <= 1f - margin;
+        }
+
+        /// <summary>
+        /// A world point as an offset from another, in frame-height units: (dx * aspect, dy) in viewport
+        /// terms, so one unit is the frame's height on both axes. Offsets in these units stay the same
+        /// shape at any resolution. False if either point is behind the camera.
+        /// </summary>
+        public static bool TryFrameOffset(
+            this CinemachineCamera vcam,
+            Vector3 fromWorld,
+            Vector3 toWorld,
+            float aspect,
+            out Vector2 offset,
+            CameraProjection projection = CameraProjection.Raw)
+        {
+            offset = default;
+            if (!vcam.TryWorldToViewportPoint(fromWorld, aspect, out Vector3 from, projection)) return false;
+            if (!vcam.TryWorldToViewportPoint(toWorld, aspect, out Vector3 to, projection)) return false;
+
+            offset = new Vector2((to.x - from.x) * aspect, to.y - from.y);
+            return true;
+        }
+
+        /// <summary>
+        /// Evaluates the camera's pipeline with damping skipped and returns the resulting state. Its raw
+        /// position and orientation are where the camera will rest. See CameraProjection.Settled.
+        /// </summary>
+        public static CameraState EvaluateSettledState(this CinemachineCamera vcam, Vector3? worldUp = null)
+        {
+            if (!CinemachineCore.IsLive(vcam))
+                vcam.InternalUpdateCameraState(worldUp ?? Vector3.up, -1f);
+
+            return vcam.State;
         }
 
         private static Ray OrthographicRay(
@@ -238,6 +308,16 @@ namespace ShoelaceStudios.Utilities.Extensions
                     vcam.transform.position,
                     vcam.transform.rotation,
                     vcam.Lens);
+            }
+
+            if (projection == CameraProjection.Settled)
+            {
+                CameraState settled = vcam.EvaluateSettledState();
+
+                return new ProjectionState(
+                    settled.RawPosition,
+                    settled.RawOrientation,
+                    settled.Lens);
             }
 
             CameraState state = vcam.State;
